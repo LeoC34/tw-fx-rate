@@ -1,0 +1,20 @@
+# 打包產物（App 放到 GitHub Releases，不放進原始碼）
+*.app/
+*.zip
+
+# 個人設定與快取
+fx_settings.json
+geocache*.json
+bot_debug.txt
+bot_rates.csv
+
+# 開發時下載的測試資料
+bank_*.zip
+bankno.csv
+hncb.json
+chb.json
+
+# macOS / Python 雜項
+.DS_Store
+__pycache__/
+*.pyc

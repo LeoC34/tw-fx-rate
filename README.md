@@ -109,6 +109,10 @@ bash build_app.sh
 4. ad-hoc 簽章、自我檢查
 5. 產生 `外幣匯率比價.zip`，可以直接放到 Releases
 
+### 用 GitHub Actions 自動打包
+
+本專案的 `.github/workflows/build.yml` 會在**發布 Release 時自動打包**，並把 `外幣匯率比價.zip` 附加到該 Release，不需要自己的 Mac 也能發布新版。也可以到「Actions → 打包 Mac App → Run workflow」手動執行，打包結果會放在該次執行的 Artifacts。
+
 ### 專案結構
 
 | 檔案 | 說明 |
@@ -116,6 +120,7 @@ bash build_app.sh
 | `fxrank.py` | 抓匯率、算手續費、排名、分行資料（內嵌），只用 Python 標準函式庫 |
 | `FXRankApp.swift` | SwiftUI 畫面：查詢、排名、地圖、定位、臺銀內建瀏覽器 |
 | `build_app.sh` | 打包成 `.app` 與 `.zip` |
+| `.github/workflows/build.yml` | GitHub Actions：發布 Release 時自動打包 |
 
 銀行網頁改版時，通常只需要修改 `fxrank.py` 裡對應的解析函式，再重新打包。
 

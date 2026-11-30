@@ -19,7 +19,13 @@ done
 if ! ls "${CACHE}"/cpython-*-aarch64-apple-darwin-*.tar.gz >/dev/null 2>&1 || \
    ! ls "${CACHE}"/cpython-*-x86_64-apple-darwin-*.tar.gz >/dev/null 2>&1; then
   echo "① 下載可攜式 Python（python-build-standalone，第一次約需 1–2 分鐘）…"
-  curl -fsSL "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest" -o "${CACHE}/release.json"
+  # 在 GitHub Actions 上執行時帶上權杖，避免 GitHub API 次數限制
+  if [ -n "${GH_TOKEN:-}" ]; then
+    curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+      "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest" -o "${CACHE}/release.json"
+  else
+    curl -fsSL "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest" -o "${CACHE}/release.json"
+  fi
   /usr/bin/python3 - "${CACHE}/release.json" "${PY_SERIES}" > "${CACHE}/urls.txt" <<'PY'
 import json, re, sys
 rel = json.load(open(sys.argv[1]))
@@ -116,27 +122,37 @@ cat > "${APP}/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-# ---------- 4. 簽章（ad-hoc，先簽裡面的 Python，再簽整個 App） ----------
-echo "④ 簽章…"
+# ---------- 4. 自我檢查（不能留下任何暫存檔，否則簽章會失效） ----------
+echo "④ 自我檢查…"
+HOST=$(uname -m)
+PY="${APP}/Contents/Resources/python/${HOST}/bin/python3"
+if [ -x "${PY}" ]; then
+  PYTHONDONTWRITEBYTECODE=1 SSL_CERT_FILE=/etc/ssl/cert.pem "${PY}" -B -c "import ssl, json, zlib, http.cookiejar, html.parser, concurrent.futures; print('   Python', __import__('sys').version.split()[0], '模組正常')"
+  PYTHONDONTWRITEBYTECODE=1 FXRANK_SETTINGS="$(mktemp -d)/fx_settings.json" \
+    "${PY}" -B "${APP}/Contents/Resources/fxrank.py" --list-areas > /dev/null && echo "   fxrank.py 可正常執行"
+else
+  echo "   （這台 Mac 是 ${HOST}，略過自我檢查）"
+fi
+# 保險起見再清一次暫存檔
+find "${APP}" -name "__pycache__" -type d -prune -exec rm -rf {} +
+find "${APP}" -name ".DS_Store" -delete
+
+# ---------- 5. 簽章（ad-hoc，先簽裡面的 Python，再簽整個 App，最後驗證） ----------
+echo "⑤ 簽章…"
+xattr -cr "${APP}"
 find "${APP}/Contents/Resources/python" -type f \( -perm -u+x -o -name "*.so" -o -name "*.dylib" \) -print0 |
   while IFS= read -r -d '' f; do
     if file "${f}" | grep -q "Mach-O"; then codesign --force -s - "${f}" >/dev/null 2>&1 || true; fi
   done
 codesign --force -s - "${APP}"
-
-# ---------- 5. 自我檢查 ----------
-echo "⑤ 自我檢查…"
-HOST=$(uname -m)
-PY="${APP}/Contents/Resources/python/${HOST}/bin/python3"
-if [ -x "${PY}" ]; then
-  SSL_CERT_FILE=/etc/ssl/cert.pem "${PY}" -c "import ssl, json, zlib, http.cookiejar, html.parser, concurrent.futures; print('   Python', __import__('sys').version.split()[0], '模組正常')"
-  "${PY}" "${APP}/Contents/Resources/fxrank.py" --list-areas > /dev/null && echo "   fxrank.py 可正常執行"
+if codesign --verify --deep --strict "${APP}" 2>/dev/null; then
+  echo "   簽章驗證通過"
 else
-  echo "   （這台 Mac 是 ${HOST}，略過自我檢查）"
+  echo "❌ 簽章驗證失敗，請把這個畫面截圖回報"; codesign --verify --deep --strict --verbose=2 "${APP}"; exit 1
 fi
 
 # ---------- 6. 壓縮成可以分享的 zip ----------
-ditto -c -k --keepParent "${APP}" "${ZIP}"
+ditto -c -k --norsrc --noextattr --noacl --keepParent "${APP}" "${ZIP}"
 echo ""
 echo "✅ 完成！"
 echo "   App：$(pwd)/${APP}（$(du -sh "${APP}" | awk '{print $1}')）"

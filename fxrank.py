@@ -733,6 +733,49 @@ def match_area(branches, area):
     return pool, None
 
 
+# ---------- 全台各幣別最低匯率（給走勢圖、到價通知用） ----------
+
+def market_best(results):
+    """回傳 {幣別: {"cash": {...}, "spot": {...}}}：全台最低的賣出匯率、各銀行平均、每家銀行的價格。
+    有今天的報價時，不採用前幾天的舊牌告（週末等全部都是舊的時候才用舊的）。"""
+    best = {}
+    today = now_taipei().date()
+    for kind, key in (("cash", "cash_sell"), ("spot", "spot_sell")):
+        cands = {}
+        for name, data, err in results:
+            if err:
+                continue
+            fresh, _ = describe_time(data.get("_time"), data.get("_date_only", False))
+            t = data.get("_time")
+            if t is not None and t.date() < today:
+                fresh = "old"          # 前幾天的牌告，有今天的資料時不採用
+            for code, r in data.items():
+                if code.startswith("_") or not isinstance(r, dict) or not r.get(key):
+                    continue
+                cands.setdefault(code, []).append((r[key], name, fresh))
+        for code, items in cands.items():
+            usable = sorted([x for x in items if x[2] != "old"] or items)
+            rate, bank, fresh = usable[0]
+            best.setdefault(code, {})[kind] = {
+                "rate": rate, "bank": bank, "freshness": fresh,
+                "avg": round(sum(x[0] for x in usable) / len(usable), 6),   # 各銀行賣出價平均
+                "worst": usable[-1][0],
+                "count": len(usable),
+                "banks": [{"bank": n, "rate": r, "freshness": f} for r, n, f in usable],
+            }
+    return best
+
+
+def snapshot(offline=None):
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda b: load(b, offline), BANKS))
+    return {
+        "generated_at": now_taipei().strftime("%Y-%m-%d %H:%M:%S"),
+        "market": market_best(results),
+        "errors": [{"bank": n, "message": e} for n, _, e in results if e],
+    }
+
+
 # ---------- 計算排名（給文字版和 App 共用） ----------
 
 def build_result(args, settings):
@@ -760,6 +803,7 @@ def build_result(args, settings):
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(lambda b: load(b, args.offline), BANKS))
+    market = market_best(results)
 
     no_branch = []
     if area_branches is not None:
@@ -820,6 +864,7 @@ def build_result(args, settings):
         "no_branch": no_branch,
         "no_rate": no_rate,
         "errors": errors,
+        "market": market,
     }
 
 
@@ -900,6 +945,7 @@ def main():
     ap.add_argument("--list-areas", action="store_true", help="列出有分行的縣市和行政區（JSON）")
     ap.add_argument("--bot-csv", metavar="FILE", help=argparse.SUPPRESS)   # App 用瀏覽器抓到的臺銀 CSV
     ap.add_argument("--offline", metavar="DIR", help=argparse.SUPPRESS)
+    ap.add_argument("--snapshot", action="store_true", help="只輸出全台各幣別最低匯率（JSON，給到價通知用）")
     args = ap.parse_args()
 
     if args.list_areas:
@@ -921,6 +967,10 @@ def main():
                 OVERRIDES["臺灣銀行"] = f.read()
         except OSError:
             pass
+
+    if args.snapshot:
+        print(json.dumps(snapshot(args.offline), ensure_ascii=False))
+        return
 
     settings = load_settings()
     res = build_result(args, settings)

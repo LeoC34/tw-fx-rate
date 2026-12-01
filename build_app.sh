@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 APP="外幣匯率比價.app"
-ZIP="外幣匯率比價.zip"
+ZIP="TW-FX-Rate.zip"   # GitHub 不接受中文附檔名，用英文；解壓縮後仍是「外幣匯率比價.app」
 CACHE="$HOME/Library/Caches/fxrank-build"
 PY_SERIES="3.12"
 mkdir -p "${CACHE}"
@@ -74,9 +74,9 @@ rm -rf "${APP}" "${ZIP}"
 mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources/python"
 BUILD=$(mktemp -d)
 swiftc -O -parse-as-library -target arm64-apple-macos13.0 FXRankApp.swift -o "${BUILD}/arm64" \
-  -framework SwiftUI -framework AppKit -framework WebKit -framework MapKit -framework CoreLocation
+  -framework SwiftUI -framework AppKit -framework WebKit -framework MapKit -framework CoreLocation -framework UserNotifications
 if swiftc -O -parse-as-library -target x86_64-apple-macos13.0 FXRankApp.swift -o "${BUILD}/x86_64" \
-     -framework SwiftUI -framework AppKit -framework WebKit -framework MapKit -framework CoreLocation 2>/dev/null; then
+     -framework SwiftUI -framework AppKit -framework WebKit -framework MapKit -framework CoreLocation -framework UserNotifications 2>/dev/null; then
   lipo -create "${BUILD}/arm64" "${BUILD}/x86_64" -output "${APP}/Contents/MacOS/FXRank"
   ARCHS="arm64 x86_64"
 else
@@ -112,8 +112,8 @@ cat > "${APP}/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>外幣匯率比價</string>
   <key>CFBundleDisplayName</key><string>外幣匯率比價</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.2</string>
-  <key>CFBundleVersion</key><string>3</string>
+  <key>CFBundleShortVersionString</key><string>1.3</string>
+  <key>CFBundleVersion</key><string>4</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSLocationUsageDescription</key><string>用來找出你附近能換外幣的銀行分行。</string>

@@ -7,6 +7,7 @@ import AppKit
 import WebKit
 import MapKit
 import CoreLocation
+import UserNotifications
 
 // MARK: - fxrank.py 輸出的 JSON 格式
 
@@ -24,6 +25,7 @@ struct FXResult: Decodable {
     let noBranch: [String]
     let noRate: [String]
     let errors: [BankError]
+    var market: [String: MarketBox]? = nil      // 全台各幣別最低匯率（走勢圖、到價通知用）
 }
 
 struct RankRow: Decodable, Identifiable {
@@ -884,6 +886,8 @@ let currencies: [(String, String)] = [
     ("JPY", "日圓"), ("USD", "美金"), ("EUR", "歐元"), ("CNY", "人民幣"), ("HKD", "港幣"),
     ("KRW", "韓元"), ("GBP", "英鎊"), ("AUD", "澳幣"), ("CAD", "加幣"), ("SGD", "新加坡幣"),
     ("THB", "泰銖"), ("CHF", "瑞士法郎"), ("NZD", "紐西蘭幣"), ("ZAR", "南非幣"), ("SEK", "瑞典幣"),
+    ("MYR", "馬來幣"), ("PHP", "菲律賓比索"), ("IDR", "印尼盾"), ("VND", "越南盾"), ("MOP", "澳門幣"),
+    ("MXN", "墨西哥比索"), ("CNH", "離岸人民幣"),
 ]
 
 // MARK: - 設計：毛玻璃＋湖水綠
@@ -1043,13 +1047,757 @@ struct GlassButtonStyle: ButtonStyle {
     }
 }
 
+// MARK: - 走勢紀錄（每次查詢、每次到價檢查都記下全台最低匯率）
+
+struct BankRate: Codable {
+    let bank: String
+    let rate: Double
+    let freshness: String?
+}
+
+struct MarketEntry: Codable {
+    let rate: Double          // 全台最低
+    let bank: String
+    let freshness: String?
+    let avg: Double?          // 各銀行平均
+    let worst: Double?
+    let count: Int?
+    let banks: [BankRate]?    // 每家銀行，由低到高
+}
+
+struct MarketBox: Codable {
+    let cash: MarketEntry?
+    let spot: MarketEntry?
+}
+
+struct Snapshot: Decodable {
+    let generatedAt: String
+    let market: [String: MarketBox]
+}
+
+struct HistoryPoint: Codable, Identifiable {
+    var id: String { c + "|" + k + "|" + String(t.timeIntervalSince1970) }
+    let t: Date      // 時間
+    let c: String    // 幣別
+    let k: String    // cash／spot
+    let r: Double    // 全台最低賣出匯率
+    let b: String    // 哪家銀行
+}
+
+extension Paths {
+    static var dataDir: URL { settingsFile.deletingLastPathComponent() }
+
+    /// 目前要用的 fxrank.py（跟主畫面同一個設定）
+    static var script: String {
+        let custom = UserDefaults.standard.string(forKey: "customScriptPath") ?? ""
+        if !custom.isEmpty { return custom }
+        return bundledScript ?? (NSHomeDirectory() + "/Downloads/fxrank.py")
+    }
+}
+
+extension BotFetcher {
+    /// 讀臺灣銀行；成功就回傳要交給 fxrank.py 的參數，失敗回傳空陣列（並留下紀錄）
+    @MainActor
+    static func args() async -> [String] {
+        let (csv, log) = await fetch()
+        guard let csv = csv else {
+            // 只有失敗時才留紀錄，放在 ~/Library/Logs/外幣匯率比價/
+            let dir = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Logs/外幣匯率比價")
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? log.write(to: dir.appendingPathComponent("bot_debug.txt"), atomically: true, encoding: .utf8)
+            return []
+        }
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bot_rates_\(UUID().uuidString).csv")
+        guard (try? csv.write(to: file, atomically: true, encoding: .utf8)) != nil else { return [] }
+        return ["--bot-csv", file.path]
+    }
+}
+
+@MainActor
+final class HistoryStore: ObservableObject {
+    @Published private(set) var points: [HistoryPoint]
+    private let file: URL
+
+    nonisolated init() {
+        let f = Paths.settingsFile.deletingLastPathComponent().appendingPathComponent("history.json")
+        file = f
+        _points = Published(initialValue: HistoryStore.read(f))
+    }
+
+    nonisolated static func read(_ f: URL) -> [HistoryPoint] {
+        guard let data = try? Data(contentsOf: f) else { return [] }
+        let d = JSONDecoder()
+        d.dateDecodingStrategy = .iso8601
+        return (try? d.decode([HistoryPoint].self, from: data)) ?? []
+    }
+
+    private func save() {
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
+                                                 withIntermediateDirectories: true)
+        let e = JSONEncoder()
+        e.dateEncodingStrategy = .iso8601
+        if let data = try? e.encode(points) { try? data.write(to: file, options: .atomic) }
+    }
+
+    func record(_ market: [String: MarketBox], at date: Date = Date()) {
+        var pts = points
+        for (code, box) in market {
+            let pairs: [(String, MarketEntry?)] = [("cash", box.cash), ("spot", box.spot)]
+            for (kind, entry) in pairs {
+                guard let e = entry else { continue }
+                // 20 分鐘內同一種只留最新一筆
+                if let i = pts.lastIndex(where: { $0.c == code && $0.k == kind }),
+                   date.timeIntervalSince(pts[i].t) < 20 * 60 {
+                    pts.remove(at: i)
+                }
+                pts.append(HistoryPoint(t: date, c: code, k: kind, r: e.rate, b: e.bank))
+            }
+        }
+        // 一週內的全部保留；更早的每天只留最低的一筆；最多保留 400 天
+        let cutoff = date.addingTimeInterval(-400 * 86400)
+        let weekAgo = date.addingTimeInterval(-7 * 86400)
+        let cal = Calendar.current
+        var daily: [String: HistoryPoint] = [:]
+        var recent: [HistoryPoint] = []
+        for p in pts where p.t >= cutoff {
+            if p.t >= weekAgo { recent.append(p); continue }
+            let key = p.c + "|" + p.k + "|" + String(cal.startOfDay(for: p.t).timeIntervalSince1970)
+            if let old = daily[key], old.r <= p.r { continue }
+            daily[key] = p
+        }
+        points = (Array(daily.values) + recent).sorted { $0.t < $1.t }
+        save()
+    }
+
+    func latest(_ code: String, cash: Bool) -> HistoryPoint? {
+        let kind = cash ? "cash" : "spot"
+        return points.last(where: { $0.c == code && $0.k == kind })
+    }
+}
+
+// MARK: - 到價通知
+
+struct RateAlert: Codable, Identifiable {
+    var id = UUID()
+    var currency: String
+    var isCash: Bool
+    var target: Double
+    var enabled = true
+    var triggered = false     // 已經通知過；匯率回到目標以上才會再通知
+    var lastRate: Double? = nil
+    var lastBank: String? = nil
+}
+
+final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = NotificationDelegate()
+    // App 在前景時也要顯示通知
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        [.banner, .sound]
+    }
+}
+
+enum Notifier {
+    static func requestPermission() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    static func send(title: String, body: String) {
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { s in
+            if s.authorizationStatus == .authorized || s.authorizationStatus == .provisional {
+                let c = UNMutableNotificationContent()
+                c.title = title
+                c.body = body
+                c.sound = .default
+                center.add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
+            } else {
+                // 沒拿到通知權限時，改用系統內建的通知方式
+                func esc(_ s: String) -> String {
+                    s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+                }
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                p.arguments = ["-e", "display notification \"\(esc(body))\" with title \"\(esc(title))\" sound name \"Glass\""]
+                try? p.run()
+            }
+        }
+    }
+}
+
+@MainActor
+final class AlertMonitor: ObservableObject {
+    @Published var alerts: [RateAlert] {
+        didSet { save(); updateActivity() }
+    }
+    @Published var intervalMinutes: Int {
+        didSet {
+            UserDefaults.standard.set(intervalMinutes, forKey: "alertInterval")
+            reschedule()
+        }
+    }
+    @Published var checking = false
+    @Published var lastCheck: Date? = nil
+    @Published var lastMessage = ""
+
+    @Published private(set) var lastMarket: [String: MarketBox] = [:]
+    @Published private(set) var lastMarketTime: Date? = nil
+    private var history: HistoryStore?
+    private var timer: Timer?
+    private var activity: NSObjectProtocol?
+    private let file: URL
+
+    nonisolated init() {
+        let f = Paths.settingsFile.deletingLastPathComponent().appendingPathComponent("alerts.json")
+        file = f
+        var saved: [RateAlert] = []
+        if let data = try? Data(contentsOf: f), let list = try? JSONDecoder().decode([RateAlert].self, from: data) {
+            saved = list
+        }
+        _alerts = Published(initialValue: saved)
+        let m = UserDefaults.standard.integer(forKey: "alertInterval")
+        _intervalMinutes = Published(initialValue: m > 0 ? m : 30)
+    }
+
+    var activeCount: Int { alerts.filter { $0.enabled }.count }
+
+    /// App 開啟時呼叫（重複呼叫沒關係）
+    func start(history: HistoryStore) {
+        self.history = history
+        UNUserNotificationCenter.current().delegate = NotificationDelegate.shared
+        updateActivity()
+        guard timer == nil else { return }
+        reschedule()
+        if activeCount > 0 {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                await self?.check()
+            }
+        }
+    }
+
+    private func reschedule() {
+        timer?.invalidate()
+        let t = Timer(timeInterval: Double(intervalMinutes) * 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.check() }
+        }
+        t.tolerance = 60
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    /// 有開啟的通知時，避免 macOS 把 App 暫停（App Nap）而錯過檢查
+    private func updateActivity() {
+        let need = activeCount > 0
+        if need && activity == nil {
+            activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep],
+                                                             reason: "到價通知定時檢查匯率")
+        } else if !need, let a = activity {
+            ProcessInfo.processInfo.endActivity(a)
+            activity = nil
+        }
+    }
+
+    private func save() {
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
+                                                 withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(alerts) { try? data.write(to: file, options: .atomic) }
+    }
+
+    /// 台灣時間週一到週五 9:00–17:00（銀行會改牌告的時間）
+    static func isBankHours(_ date: Date = Date()) -> Bool {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Asia/Taipei") ?? .current
+        let c = cal.dateComponents([.weekday, .hour], from: date)
+        guard let wd = c.weekday, let h = c.hour else { return true }
+        return (2...6).contains(wd) && (9..<17).contains(h)
+    }
+
+    func add(currency: String, isCash: Bool, target: Double) {
+        Notifier.requestPermission()
+        alerts.append(RateAlert(currency: currency, isCash: isCash, target: target))
+        if !lastMarket.isEmpty { evaluate(lastMarket) }
+    }
+
+    func remove(_ id: UUID) {
+        alerts.removeAll { $0.id == id }
+    }
+
+    func setEnabled(_ id: UUID, _ on: Bool) {
+        guard let i = alerts.firstIndex(where: { $0.id == id }) else { return }
+        alerts[i].enabled = on
+        alerts[i].triggered = false
+        if on && !lastMarket.isEmpty { evaluate(lastMarket) }
+    }
+
+    /// 抓一次全台最低匯率；manual＝使用者按「立即檢查」（不受時段限制）
+    func check(manual: Bool = false) async {
+        guard !checking else { return }
+        if !manual && (activeCount == 0 || !AlertMonitor.isBankHours()) { return }
+        checking = true
+        lastMessage = ""
+        defer { checking = false }
+        do {
+            var args = ["--snapshot"]
+            args += await BotFetcher.args()
+            let data = try await Runner.run(script: Paths.script, args: args)
+            let snap = try Runner.decoder().decode(Snapshot.self, from: data)
+            history?.record(snap.market)
+            lastCheck = Date()
+            evaluate(snap.market)
+        } catch {
+            lastMessage = "檢查失敗：\(error.localizedDescription)"
+        }
+    }
+
+    /// 比對目標匯率；剛達標的發通知
+    func evaluate(_ market: [String: MarketBox]) {
+        lastMarket = market
+        lastMarketTime = Date()
+        var list = alerts
+        var hits: [(RateAlert, MarketEntry)] = []
+        for i in list.indices {
+            guard let box = market[list[i].currency],
+                  let e = list[i].isCash ? box.cash : box.spot else { continue }
+            list[i].lastRate = e.rate
+            list[i].lastBank = e.bank
+            if e.rate <= list[i].target {
+                if list[i].enabled && !list[i].triggered {
+                    hits.append((list[i], e))
+                    list[i].triggered = true
+                }
+            } else {
+                list[i].triggered = false
+            }
+        }
+        alerts = list
+        for (a, e) in hits {
+            let name = currencies.first(where: { $0.0 == a.currency })?.1 ?? a.currency
+            let kind = a.isCash ? "現鈔" : "即期"
+            Notifier.send(title: "\(name)\(kind)到價了：\(rateText(e.rate))",
+                          body: "\(e.bank) 的\(kind)賣出匯率 \(rateText(e.rate))，已低於你設定的 \(rateText(a.target))。匯率僅供參考，以銀行臨櫃為準。")
+        }
+    }
+}
+
+let shortTime: DateFormatter = {
+    let f = DateFormatter()
+    f.dateFormat = "M/d HH:mm"
+    return f
+}()
+
+// MARK: - 匯率總覽：台幣能換多少外幣
+
+func fxAmount(_ v: Double) -> String {
+    let f = NumberFormatter()
+    f.numberStyle = .decimal
+    f.maximumFractionDigits = v >= 1000 ? 0 : 2
+    f.minimumFractionDigits = 0
+    return f.string(from: NSNumber(value: v)) ?? String(format: "%.2f", v)
+}
+
+struct OverviewView: View {
+    @ObservedObject var monitor: AlertMonitor
+    @AppStorage("overviewTWD") private var twdText: String = "100000"
+    @AppStorage("overviewCash") private var isCash: Bool = true
+    @AppStorage("overviewBase") private var base: String = "bot"     // bot 臺灣銀行／avg 各銀行均價
+    @State private var expanded: Set<String> = []
+
+    var twd: Double? {
+        let v = Double(twdText.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespaces))
+        return (v ?? 0) > 0 ? v : nil
+    }
+
+    /// 依常用順序排列，沒有牌告的幣別不顯示
+    var rows: [(String, String, MarketEntry)] {
+        var out: [(String, String, MarketEntry)] = []
+        var seen = Set<String>()
+        for (code, name) in currencies {
+            seen.insert(code)
+            if let box = monitor.lastMarket[code], let e = isCash ? box.cash : box.spot {
+                out.append((code, name, e))
+            }
+        }
+        for code in monitor.lastMarket.keys.sorted() where !seen.contains(code) {
+            if let box = monitor.lastMarket[code], let e = isCash ? box.cash : box.spot {
+                out.append((code, code, e))
+            }
+        }
+        return out
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            controls
+            if monitor.lastMarket.isEmpty {
+                VStack(spacing: 12) {
+                    Spacer()
+                    if monitor.checking {
+                        ProgressView()
+                        Text("正在抓 17 家銀行的匯率…（約 10–30 秒）").foregroundStyle(.secondary)
+                    } else {
+                        Image(systemName: "globe.asia.australia")
+                            .font(.system(size: 44, weight: .light))
+                            .foregroundStyle(Theme.gradient)
+                        Text(monitor.lastMessage.isEmpty ? "按「更新匯率」抓取各銀行最新牌告" : monitor.lastMessage)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(rows, id: \.0) { item in
+                            row(code: item.0, name: item.1, e: item.2)
+                        }
+                        notes
+                    }
+                    .padding(.vertical, 4)
+                    .padding(.horizontal, 2)
+                }
+                .frame(maxHeight: .infinity)
+            }
+        }
+        .onAppear {
+            // 沒有資料，或資料超過 10 分鐘，就自動更新
+            let old = monitor.lastMarketTime.map { Date().timeIntervalSince($0) > 600 } ?? true
+            if old && !monitor.checking {
+                Task { await monitor.check(manual: true) }
+            }
+        }
+    }
+
+    var controls: some View {
+        HStack(alignment: .bottom, spacing: 14) {
+            Field(title: "我有台幣") {
+                HStack(spacing: 6) {
+                    Text("NT$").font(.caption.weight(.semibold)).foregroundStyle(Theme.teal)
+                    TextField("100000", text: $twdText)
+                        .textFieldStyle(.plain)
+                        .font(.body.monospacedDigit())
+                }
+            }
+            .frame(width: 150)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("類型").font(.caption).foregroundStyle(.secondary)
+                PillToggle(isCash: $isCash)
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("比較基準").font(.caption).foregroundStyle(.secondary)
+                Picker("", selection: $base) {
+                    Text("臺灣銀行").tag("bot")
+                    Text("各銀行均價").tag("avg")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 170)
+            }
+
+            Spacer()
+
+            VStack(alignment: .trailing, spacing: 3) {
+                if let t = monitor.lastMarketTime {
+                    Label("更新於 \(shortTime.string(from: t))", systemImage: "clock")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if !monitor.lastMessage.isEmpty && !monitor.lastMarket.isEmpty {
+                    Text(monitor.lastMessage).font(.caption).foregroundStyle(.orange).lineLimit(1)
+                }
+            }
+
+            if monitor.checking && !monitor.lastMarket.isEmpty {
+                ProgressView().controlSize(.small)
+            }
+            Button {
+                Task { await monitor.check(manual: true) }
+            } label: {
+                Label("更新匯率", systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(PrimaryButtonStyle())
+            .disabled(monitor.checking)
+            .opacity(monitor.checking ? 0.6 : 1)
+        }
+        .glass(radius: 22, padding: 18)
+    }
+
+    /// 回傳 (基準匯率, 名稱, 是否因臺銀沒資料而改用均價)
+    func baseline(_ e: MarketEntry) -> (Double, String, Bool) {
+        let avg = e.avg ?? e.rate
+        guard base == "bot" else { return (avg, "均價", false) }
+        if let bot = e.banks?.first(where: { $0.bank == "臺灣銀行" }) {
+            return (bot.rate, "臺銀", false)
+        }
+        return (avg, "均價", true)
+    }
+
+    func row(code: String, name: String, e: MarketEntry) -> some View {
+        let isOpen = expanded.contains(code)
+        let (avg, label, fellBack) = baseline(e)
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                    if isOpen { expanded.remove(code) } else { expanded.insert(code) }
+                }
+            } label: {
+                HStack(spacing: 14) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(name).font(.system(size: 16, weight: .semibold))
+                            Text(code).font(.caption.weight(.semibold)).foregroundStyle(Theme.teal)
+                        }
+                        Text("\(e.count ?? 1) 家銀行有牌告").font(.caption).foregroundStyle(.secondary)
+                    }
+                    .frame(width: 150, alignment: .leading)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text("\(label) \(rateText(avg))").font(.callout.monospacedDigit())
+                            if fellBack {
+                                Chip(text: "臺銀無資料", color: .orange)
+                            }
+                        }
+                        Text("最低 \(rateText(e.rate))・\(e.bank)")
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                    .frame(width: 210, alignment: .leading)
+
+                    Spacer()
+
+                    if let twd = twd {
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text("用\(label)約可換 \(fxAmount(twd / avg)) \(code)")
+                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            Text("\(fxAmount(twd / e.rate)) \(code)")
+                                .font(.system(size: 18, weight: .bold, design: .rounded).monospacedDigit())
+                                .foregroundStyle(Theme.gradient)
+                            if twd / e.rate - twd / avg > 0 {
+                                Text("在\(e.bank)換，比\(label)多 \(fxAmount(twd / e.rate - twd / avg))")
+                                    .font(.caption2).foregroundStyle(Theme.tealDeep)
+                            }
+                        }
+                    }
+                    Image(systemName: "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(isOpen ? 180 : 0))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isOpen {
+                VStack(spacing: 4) {
+                    ForEach(Array((e.banks ?? []).enumerated()), id: \.offset) { pair in
+                        bankLine(pair.offset + 1, pair.element, code: code, avg: avg, label: label)
+                    }
+                }
+                .padding(.top, 10)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .glass(radius: 16, padding: 14)
+    }
+
+    func bankLine(_ rank: Int, _ b: BankRate, code: String, avg: Double, label: String) -> some View {
+        HStack(spacing: 10) {
+            Text("\(rank)").font(.caption.weight(.bold).monospacedDigit())
+                .frame(width: 22)
+                .foregroundStyle(rank == 1 ? Theme.teal : .secondary)
+            Text(b.bank).font(.callout).frame(width: 90, alignment: .leading)
+            Text(rateText(b.rate)).font(.callout.monospacedDigit()).frame(width: 90, alignment: .leading)
+            Text(b.rate < avg ? "低於\(label)" : (b.rate > avg ? "高於\(label)" : "等於\(label)"))
+                .font(.caption)
+                .foregroundStyle(b.rate < avg ? Theme.teal : .secondary)
+            Spacer()
+            if let twd = twd {
+                Text("\(fxAmount(twd / b.rate)) \(code)").font(.callout.monospacedDigit())
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    var notes: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Label(base == "bot"
+                  ? "基準＝臺灣銀行的\(isCash ? "現鈔" : "即期")賣出匯率；臺銀讀取失敗或沒有該幣別時，改用各銀行均價並標「臺銀無資料」。"
+                  : "均價＝有牌告的各銀行「\(isCash ? "現鈔" : "即期")賣出匯率」平均；有今天的牌告時，不採用前幾天的舊牌告。",
+                  systemImage: "function")
+            Label("可換金額＝台幣 ÷ 匯率，不含臨櫃手續費。要算手續費、找分行，請到「比價查詢」。",
+                  systemImage: "info.circle")
+            Label("點一列可看每家銀行的匯率。匯率僅供參考，實際以銀行臨櫃為準。", systemImage: "checkmark.shield")
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glass(radius: 14, padding: 12)
+    }
+}
+
+// MARK: - 到價通知視窗
+
+struct AlertsView: View {
+    @ObservedObject var monitor: AlertMonitor
+    @ObservedObject var history: HistoryStore
+    @State var currency: String
+    @State var isCash: Bool
+    @State private var targetText = ""
+    @Environment(\.dismiss) private var dismiss
+
+    var currentHint: String {
+        guard let p = history.latest(currency, cash: isCash) else { return "還沒有這個幣別的紀錄" }
+        return "目前全台最低 \(rateText(p.r))（\(p.b)・\(shortTime.string(from: p.t))）"
+    }
+
+    var targetValue: Double? {
+        let v = Double(targetText.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespaces))
+        return (v ?? 0) > 0 ? v : nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("到價通知", systemImage: "bell.badge")
+                    .font(.system(size: 20, weight: .bold, design: .rounded))
+                Spacer()
+                Button("關閉") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            Text("任何一家銀行的牌告賣出匯率低於或等於目標時，Mac 會跳出通知（只看匯率，不含手續費）。\nApp 需要保持開啟：可以關掉視窗，但不要結束 App。只在週一到週五 9:00–17:00 自動檢查。")
+                .font(.callout).foregroundStyle(.secondary)
+
+            // 新增
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 12) {
+                    Picker("", selection: $currency) {
+                        ForEach(currencies, id: \.0) { c in Text("\(c.1)  \(c.0)").tag(c.0) }
+                    }
+                    .labelsHidden()
+                    .frame(width: 150)
+                    PillToggle(isCash: $isCash)
+                    Text("≤").font(.title3)
+                    TextField("目標匯率", text: $targetText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.body.monospacedDigit())
+                        .frame(width: 110)
+                    Button {
+                        if let v = targetValue {
+                            monitor.add(currency: currency, isCash: isCash, target: v)
+                            targetText = ""
+                        }
+                    } label: {
+                        Label("加入", systemImage: "plus")
+                    }
+                    .buttonStyle(PrimaryButtonStyle())
+                    .disabled(targetValue == nil)
+                    .opacity(targetValue == nil ? 0.5 : 1)
+                }
+                Text(currentHint).font(.caption).foregroundStyle(.secondary)
+            }
+            .glass(radius: 16, padding: 14)
+
+            // 清單
+            if monitor.alerts.isEmpty {
+                Text("還沒有設定任何到價通知。").foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach(monitor.alerts) { a in row(a) }
+                    }
+                    .padding(2)
+                }
+                .frame(maxHeight: .infinity)
+            }
+
+            // 底部
+            HStack(spacing: 12) {
+                Text("每").font(.callout)
+                Picker("", selection: $monitor.intervalMinutes) {
+                    Text("15 分鐘").tag(15)
+                    Text("30 分鐘").tag(30)
+                    Text("1 小時").tag(60)
+                    Text("2 小時").tag(120)
+                }
+                .labelsHidden()
+                .frame(width: 110)
+                Text("檢查一次").font(.callout)
+                if let t = monitor.lastCheck {
+                    Text("・上次檢查 \(shortTime.string(from: t))").font(.caption).foregroundStyle(.secondary)
+                }
+                if !monitor.lastMessage.isEmpty {
+                    Text(monitor.lastMessage).font(.caption).foregroundStyle(.orange).lineLimit(1)
+                }
+                Spacer()
+                if monitor.checking { ProgressView().controlSize(.small) }
+                Button {
+                    Task { await monitor.check(manual: true) }
+                } label: {
+                    Label("立即檢查", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(GlassButtonStyle())
+                .disabled(monitor.checking)
+            }
+        }
+        .padding(22)
+        .frame(width: 700, height: 520)
+    }
+
+    func row(_ a: RateAlert) -> some View {
+        let name = currencies.first(where: { $0.0 == a.currency })?.1 ?? a.currency
+        let reached = a.lastRate.map { $0 <= a.target } ?? false
+        return HStack(spacing: 12) {
+            Image(systemName: reached ? "bell.and.waves.left.and.right.fill" : "bell")
+                .foregroundStyle(reached && a.enabled ? AnyShapeStyle(Theme.gradient) : AnyShapeStyle(.secondary))
+                .frame(width: 24)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("\(name) \(a.currency)・\(a.isCash ? "現鈔" : "即期") ≤ \(rateText(a.target))")
+                    .font(.system(size: 15, weight: .semibold))
+                if let r = a.lastRate {
+                    Text("最近一次：\(rateText(r))（\(a.lastBank ?? "")）")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("等待下一次檢查").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            if a.lastRate != nil {
+                Chip(text: reached ? "已達標" : "未達標", color: reached ? Theme.teal : .secondary)
+            }
+            Toggle("", isOn: Binding(get: { a.enabled }, set: { monitor.setEnabled(a.id, $0) }))
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .controlSize(.small)
+            Button {
+                monitor.remove(a.id)
+            } label: {
+                Image(systemName: "trash")
+            }
+            .buttonStyle(.borderless)
+            .help("刪除")
+        }
+        .opacity(a.enabled ? 1 : 0.55)
+        .glass(radius: 14, padding: 12)
+    }
+}
+
 // MARK: - 畫面
 
 @main
 struct FXRankApp: App {
+    @StateObject private var history = HistoryStore()
+    @StateObject private var monitor = AlertMonitor()
+
     var body: some Scene {
         WindowGroup("外幣匯率比價") {
             ContentView()
+                .environmentObject(history)
+                .environmentObject(monitor)
+                .onAppear { monitor.start(history: history) }
                 .frame(minWidth: 900, minHeight: 660)
                 .tint(Theme.teal)
         }
@@ -1081,6 +1829,10 @@ struct ContentView: View {
     @State private var expanded: Set<String> = []
     @State private var showMap = false
     @StateObject private var geo = GeoStore()
+    @EnvironmentObject private var history: HistoryStore
+    @EnvironmentObject private var monitor: AlertMonitor
+    @State private var showAlerts = false
+    @AppStorage("page") private var page: String = "compare"     // compare 比價查詢／overview 匯率總覽
 
     // 我的附近
     @AppStorage("useNearby") private var useNearby: Bool = false
@@ -1101,8 +1853,12 @@ struct ContentView: View {
             GlassBackground()
             VStack(alignment: .leading, spacing: 14) {
                 header
-                controls
-                content
+                if page == "overview" {
+                    OverviewView(monitor: monitor)
+                } else {
+                    controls
+                    content
+                }
                 footer
             }
             .padding(.horizontal, 22)
@@ -1112,6 +1868,9 @@ struct ContentView: View {
         .task {
             Paths.migrateOldSettings()
             await loadAreas()
+        }
+        .sheet(isPresented: $showAlerts) {
+            AlertsView(monitor: monitor, history: history, currency: currency, isCash: isCash)
         }
     }
 
@@ -1127,6 +1886,20 @@ struct ContentView: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
             Spacer()
+            Picker("", selection: $page) {
+                Label("比價查詢", systemImage: "list.number").tag("compare")
+                Label("匯率總覽", systemImage: "globe.asia.australia").tag("overview")
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 230)
+            Button {
+                showAlerts = true
+            } label: {
+                Label(monitor.activeCount > 0 ? "到價通知（\(monitor.activeCount)）" : "到價通知",
+                      systemImage: monitor.activeCount > 0 ? "bell.badge.fill" : "bell")
+            }
+            .buttonStyle(GlassButtonStyle())
         }
     }
 
@@ -1564,23 +2337,16 @@ struct ContentView: View {
             }
             var args = buildArgs(area: nearbyArea)
             status = "正在用內建瀏覽器讀取臺灣銀行…"
-            let (csv, log) = await BotFetcher.fetch()
-            if csv == nil {
-                // 只有失敗時才留紀錄，放在 macOS 的 App 紀錄資料夾（~/Library/Logs/外幣匯率比價/）
-                let dir = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Logs/外幣匯率比價")
-                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                try? log.write(to: dir.appendingPathComponent("bot_debug.txt"), atomically: true, encoding: .utf8)
-            }
-            if let csv = csv {
-                let file = FileManager.default.temporaryDirectory.appendingPathComponent("bot_rates.csv")
-                if (try? csv.write(to: file, atomically: true, encoding: .utf8)) != nil {
-                    args += ["--bot-csv", file.path]
-                }
-            }
+            args += await BotFetcher.args()
             status = "正在抓其他銀行的匯率…"
             let data = try await Runner.run(script: scriptPath, args: args)
             if let r = try? Runner.decoder().decode(FXResult.self, from: data) {
                 expanded = []
+                if let m = r.market {
+                    // 順便記錄走勢、比對到價通知
+                    history.record(m)
+                    monitor.evaluate(m)
+                }
                 if let here = here {
                     // 我的附近：先把分行全部定位，再只留下半徑內的
                     status = "定位附近分行（第一次較慢）"
@@ -1658,7 +2424,7 @@ struct ContentView: View {
                                 generatedAt: r.generatedAt, ranking: rows, totalBanksRanked: rows.count,
                                 spread: totals.count >= 2 ? totals.max()! - totals.min()! : nil,
                                 staleCount: rows.filter { $0.isStale }.count,
-                                noBranch: none, noRate: r.noRate, errors: r.errors)
+                                noBranch: none, noRate: r.noRate, errors: r.errors, market: r.market)
         let pins = nearbyPins.compactMap { p -> BranchPin? in
             guard let rank = newRank[p.bank], let d = nearbyDist[p.id], d <= km else { return nil }
             return BranchPin(bank: p.bank, rank: rank, isStale: p.isStale, totalText: p.totalText,

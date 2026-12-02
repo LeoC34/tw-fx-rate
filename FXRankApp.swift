@@ -991,6 +991,7 @@ struct Chip: View {
 /// 現鈔／即期 切換
 struct PillToggle: View {
     @Binding var isCash: Bool
+    var solid: Bool = false          // true＝純色，不用漸層
     var body: some View {
         HStack(spacing: 2) {
             pill("現鈔", sub: "臨櫃換現金", on: isCash) { isCash = true }
@@ -1011,7 +1012,13 @@ struct PillToggle: View {
             .frame(height: 28)
             .foregroundStyle(on ? Color.white : Color.primary)
             .background {
-                if on { Capsule().fill(Theme.gradient).shadow(color: Theme.teal.opacity(0.4), radius: 6, y: 2) }
+                if on {
+                    if solid {
+                        Capsule().fill(Theme.teal)
+                    } else {
+                        Capsule().fill(Theme.gradient).shadow(color: Theme.teal.opacity(0.4), radius: 6, y: 2)
+                    }
+                }
             }
             .contentShape(Capsule())
         }
@@ -1389,17 +1396,40 @@ let shortTime: DateFormatter = {
 
 // MARK: - 匯率總覽：台幣能換多少外幣
 
+/// 外幣金額：大的不帶小數，小的多留幾位，1 元台幣也看得出各銀行差在哪
 func fxAmount(_ v: Double) -> String {
     let f = NumberFormatter()
     f.numberStyle = .decimal
-    f.maximumFractionDigits = v >= 1000 ? 0 : 2
     f.minimumFractionDigits = 0
-    return f.string(from: NSNumber(value: v)) ?? String(format: "%.2f", v)
+    if v >= 1000 {
+        f.maximumFractionDigits = 0
+    } else if v >= 100 {
+        f.maximumFractionDigits = 2
+    } else if v >= 1 {
+        f.maximumFractionDigits = 4
+    } else {
+        f.usesSignificantDigits = true
+        f.maximumSignificantDigits = 4
+    }
+    return f.string(from: NSNumber(value: v)) ?? String(format: "%.4f", v)
+}
+
+/// 匯率總覽用的純色按鈕（不用漸層）
+struct SolidButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.body.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 26)
+            .frame(height: 36)
+            .background(Theme.teal, in: Capsule())
+            .opacity(configuration.isPressed ? 0.8 : 1)
+    }
 }
 
 struct OverviewView: View {
     @ObservedObject var monitor: AlertMonitor
-    @AppStorage("overviewTWD") private var twdText: String = "100000"
+    @AppStorage("overviewTWD1") private var twdText: String = "1"      // 預設以 1 元台幣為基準
     @AppStorage("overviewCash") private var isCash: Bool = true
     @AppStorage("overviewBase") private var base: String = "bot"     // bot 臺灣銀行／avg 各銀行均價
     @State private var expanded: Set<String> = []
@@ -1439,7 +1469,7 @@ struct OverviewView: View {
                     } else {
                         Image(systemName: "globe.asia.australia")
                             .font(.system(size: 44, weight: .light))
-                            .foregroundStyle(Theme.gradient)
+                            .foregroundStyle(Theme.tealDeep)
                         Text(monitor.lastMessage.isEmpty ? "按「更新匯率」抓取各銀行最新牌告" : monitor.lastMessage)
                             .foregroundStyle(.secondary)
                     }
@@ -1474,7 +1504,7 @@ struct OverviewView: View {
             Field(title: "我有台幣") {
                 HStack(spacing: 6) {
                     Text("NT$").font(.caption.weight(.semibold)).foregroundStyle(Theme.teal)
-                    TextField("100000", text: $twdText)
+                    TextField("1", text: $twdText)
                         .textFieldStyle(.plain)
                         .font(.body.monospacedDigit())
                 }
@@ -1483,7 +1513,7 @@ struct OverviewView: View {
 
             VStack(alignment: .leading, spacing: 5) {
                 Text("類型").font(.caption).foregroundStyle(.secondary)
-                PillToggle(isCash: $isCash)
+                PillToggle(isCash: $isCash, solid: true)
             }
 
             VStack(alignment: .leading, spacing: 5) {
@@ -1517,7 +1547,7 @@ struct OverviewView: View {
             } label: {
                 Label("更新匯率", systemImage: "arrow.clockwise")
             }
-            .buttonStyle(PrimaryButtonStyle())
+            .buttonStyle(SolidButtonStyle())
             .disabled(monitor.checking)
             .opacity(monitor.checking ? 0.6 : 1)
         }
@@ -1553,14 +1583,22 @@ struct OverviewView: View {
                     }
                     .frame(width: 150, alignment: .leading)
 
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
-                            Text("\(label) \(rateText(avg))").font(.callout.monospacedDigit())
+                            Text(label == "臺銀" ? "臺銀匯率" : "均價")
+                                .font(.caption.weight(.semibold)).foregroundStyle(Theme.tealDeep)
                             if fellBack {
                                 Chip(text: "臺銀無資料", color: .orange)
                             }
                         }
-                        Text("最低 \(rateText(e.rate))・\(e.bank)")
+                        // 基準匯率：放大、純色底，第一眼就看得到
+                        Text(rateText(avg))
+                            .font(.system(size: 22, weight: .bold, design: .rounded).monospacedDigit())
+                            .foregroundStyle(Theme.tealDeep)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 2)
+                            .background(Theme.teal.opacity(0.18), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        Text("最低 \(rateText(e.rate))")
                             .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     }
                     .frame(width: 210, alignment: .leading)
@@ -1573,7 +1611,7 @@ struct OverviewView: View {
                                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                             Text("\(fxAmount(twd / e.rate)) \(code)")
                                 .font(.system(size: 18, weight: .bold, design: .rounded).monospacedDigit())
-                                .foregroundStyle(Theme.gradient)
+                                .foregroundStyle(Theme.tealDeep)
                             if twd / e.rate - twd / avg > 0 {
                                 Text("在\(e.bank)換，比\(label)多 \(fxAmount(twd / e.rate - twd / avg))")
                                     .font(.caption2).foregroundStyle(Theme.tealDeep)
@@ -1609,9 +1647,11 @@ struct OverviewView: View {
                 .foregroundStyle(rank == 1 ? Theme.teal : .secondary)
             Text(b.bank).font(.callout).frame(width: 90, alignment: .leading)
             Text(rateText(b.rate)).font(.callout.monospacedDigit()).frame(width: 90, alignment: .leading)
-            Text(b.rate < avg ? "低於\(label)" : (b.rate > avg ? "高於\(label)" : "等於\(label)"))
-                .font(.caption)
-                .foregroundStyle(b.rate < avg ? Theme.teal : .secondary)
+            // 低於（比基準划算）綠色、等於藍色、高於（比較貴）橘紅色
+            Chip(text: b.rate < avg ? "低於\(label)" : (b.rate > avg ? "高於\(label)" : "等於\(label)"),
+                 color: b.rate < avg ? Color(red: 0.13, green: 0.60, blue: 0.30)
+                      : (b.rate > avg ? Color(red: 0.90, green: 0.35, blue: 0.20)
+                                      : Color(red: 0.15, green: 0.45, blue: 0.85)))
             Spacer()
             if let twd = twd {
                 Text("\(fxAmount(twd / b.rate)) \(code)").font(.callout.monospacedDigit())
@@ -1832,7 +1872,7 @@ struct ContentView: View {
     @EnvironmentObject private var history: HistoryStore
     @EnvironmentObject private var monitor: AlertMonitor
     @State private var showAlerts = false
-    @AppStorage("page") private var page: String = "compare"     // compare 比價查詢／overview 匯率總覽
+    @State private var page: String = "overview"     // 每次打開都先顯示匯率總覽；compare＝比價查詢
 
     // 我的附近
     @AppStorage("useNearby") private var useNearby: Bool = false
@@ -1887,8 +1927,8 @@ struct ContentView: View {
                 .foregroundStyle(.secondary)
             Spacer()
             Picker("", selection: $page) {
-                Label("比價查詢", systemImage: "list.number").tag("compare")
                 Label("匯率總覽", systemImage: "globe.asia.australia").tag("overview")
+                Label("比價查詢", systemImage: "list.number").tag("compare")
             }
             .pickerStyle(.segmented)
             .labelsHidden()

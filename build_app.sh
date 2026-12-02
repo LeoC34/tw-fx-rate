@@ -113,7 +113,7 @@ cat > "${APP}/Contents/Info.plist" <<'PLIST'
   <key>CFBundleDisplayName</key><string>外幣匯率比價</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>1.3</string>
-  <key>CFBundleVersion</key><string>4</string>
+  <key>CFBundleVersion</key><string>5</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSLocationUsageDescription</key><string>用來找出你附近能換外幣的銀行分行。</string>

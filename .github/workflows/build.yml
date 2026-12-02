@@ -1,18 +1,25 @@
 name: 打包 Mac App
 
-# 發布 Release 時自動打包，並把「外幣匯率比價.zip」附加到該 Release。
-# 也可以在 Actions 頁面手動執行（會把 zip 放在該次執行的 Artifacts 裡）。
+# 發布 Release 時自動打包，並把「TW-FX-Rate.zip」附加到該 Release。
+# 也可以在 Actions 頁面手動執行：填入 Release 的標籤（例如 v1.3）就會附加到那個 Release。
 on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "要附加 zip 的 Release 標籤（例如 v1.3），留空就只打包"
+        required: false
+        default: ""
 
 permissions:
   contents: write
 
 jobs:
   build:
-    runs-on: macos-latest
+    # Apple 晶片的打包機常常排不到，改用 Intel 打包機（一樣會做出兩種晶片都能用的 App）
+    runs-on: macos-15-intel
+    timeout-minutes: 40
     steps:
       - name: 取得程式碼
         uses: actions/checkout@v4
@@ -23,10 +30,11 @@ jobs:
         run: bash build_app.sh
 
       - name: 附加到 Release
-        if: github.event_name == 'release'
+        if: github.event_name == 'release' || github.event.inputs.tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" "TW-FX-Rate.zip" --clobber
+          TAG: ${{ github.event.release.tag_name || github.event.inputs.tag }}
+        run: gh release upload "$TAG" "TW-FX-Rate.zip" --clobber
 
       - name: 保存打包結果
         uses: actions/upload-artifact@v4
